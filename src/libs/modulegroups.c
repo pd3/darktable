@@ -1565,6 +1565,7 @@ void init_presets(dt_lib_module_t *self)
 
   SMG(C_("modulegroup", "color"), "color");
   AM("channelmixerrgb");
+  AM("jpegmatch");
   AM("colorbalancergb");
   AM("colorchecker");
   AM("colorcontrast");
@@ -1638,6 +1639,7 @@ void init_presets(dt_lib_module_t *self)
 
   SMG(C_("modulegroup", "grading"), "grading");
   AM("channelmixerrgb");
+  AM("jpegmatch");
   AM("colorzones");
   AM("graduatednd");
   AM("rgbcurve");
@@ -1673,6 +1675,7 @@ void init_presets(dt_lib_module_t *self)
 
   SMG(C_("modulegroup", "color"), "color");
   AM("channelmixerrgb");
+  AM("jpegmatch");
   AM("colorbalancergb");
   AM("colorcorrection");
   AM("colorzones");
@@ -1723,6 +1726,7 @@ void init_presets(dt_lib_module_t *self)
 
   SMG(C_("modulegroup", "color"), "color");
   AM("channelmixerrgb");
+  AM("jpegmatch");
   AM("colorbalancergb");
   AM("colorzones");
   AM("primaries");

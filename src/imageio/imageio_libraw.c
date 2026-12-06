@@ -28,6 +28,7 @@
 #include "imageio_libraw.h"
 
 #include <libraw/libraw.h>
+#include <gio/gio.h>
 
 #include <assert.h>
 #include <inttypes.h>
@@ -326,6 +327,61 @@ gboolean dt_libraw_lookup_makermodel(const char *maker, const char *model,
 }
 
 
+static int _open_raw(libraw_data_t *raw, const char *filename)
+{
+#if defined(_WIN32) && (defined(UNICODE) || defined(_UNICODE))
+  g_autofree wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
+  return wfilename ? libraw_open_wfile(raw, wfilename) : LIBRAW_IO_ERROR;
+#else
+  return libraw_open_file(raw, filename);
+#endif
+}
+
+GBytes *dt_imageio_libraw_extract_jpeg(const char *filename, GError **error)
+{
+  libraw_data_t *raw = libraw_init(0);
+  if(!raw)
+  {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, _("could not initialize LibRaw"));
+    return NULL;
+  }
+
+  GBytes *jpeg = NULL;
+  const int opened = _open_raw(raw, filename);
+  const int result = opened == LIBRAW_SUCCESS ? libraw_unpack_thumb(raw) : opened;
+  if(result != LIBRAW_SUCCESS)
+  {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                opened == LIBRAW_SUCCESS ? _("LibRaw could not extract a preview (%s)")
+                                         : _("LibRaw could not open the RAW file (%s)"),
+                libraw_strerror(result));
+  }
+  else if(raw->thumbnail.tformat != LIBRAW_THUMBNAIL_JPEG || !raw->thumbnail.thumb
+          || !raw->thumbnail.tlength)
+  {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                        _("LibRaw found a preview, but it is not a JPEG"));
+  }
+  else
+  {
+    int status = LIBRAW_SUCCESS;
+    libraw_processed_image_t *preview = libraw_dcraw_make_mem_thumb(raw, &status);
+    if(preview)
+    {
+      jpeg = g_bytes_new(preview->data, preview->data_size);
+      libraw_dcraw_clear_mem(preview);
+    }
+    else
+    {
+      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                  _("LibRaw could not prepare the embedded JPEG (%s)"), libraw_strerror(status));
+    }
+  }
+
+  libraw_close(raw);
+  return jpeg;
+}
+
 dt_imageio_retval_t dt_imageio_open_libraw(dt_image_t *img,
                                            const char *filename,
                                            dt_mipmap_buffer_t *mbuf)
@@ -338,13 +394,7 @@ dt_imageio_retval_t dt_imageio_open_libraw(dt_image_t *img,
   libraw_data_t *raw = libraw_init(0);
   if(!raw) return DT_IMAGEIO_LOAD_FAILED;
 
-#if defined(_WIN32) && (defined(UNICODE) || defined(_UNICODE))
-  wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
-  libraw_err = libraw_open_wfile(raw, wfilename);
-  g_free(wfilename);
-#else
-  libraw_err = libraw_open_file(raw, filename);
-#endif
+  libraw_err = _open_raw(raw, filename);
   if(libraw_err != LIBRAW_SUCCESS) goto error;
 
   libraw_err = libraw_unpack(raw);

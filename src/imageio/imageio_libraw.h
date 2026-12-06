@@ -28,6 +28,7 @@ gboolean dt_libraw_lookup_makermodel(const char *maker, const char *model,
                                      char *al, int al_len);
 
 dt_imageio_retval_t dt_imageio_open_libraw(dt_image_t *img, const char *filename, dt_mipmap_buffer_t *buf);
+GBytes *dt_imageio_libraw_extract_jpeg(const char *filename, GError **error);
 #else
 inline gboolean dt_libraw_lookup_makermodel(const char *maker, const char *model,
                                           char *mk, int mk_len, char *md, int md_len,

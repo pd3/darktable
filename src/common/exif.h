@@ -119,6 +119,7 @@ unsigned char *dt_exif_xmp_decode(const char *input, const int len, int *output_
 
 /** look for color space hints in data and tell the caller if it's sRGB, AdobeRGB or something else. used for mipmaps */
 dt_colorspaces_color_profile_type_t dt_exif_get_color_space(const uint8_t *data, size_t size);
+dt_image_orientation_t dt_exif_get_orientation(const uint8_t *data, size_t size);
 
 /** look for basic info in data. used import jobs */
 void dt_exif_get_basic_data(const uint8_t *data, size_t size, dt_image_basic_exif_t *basic_exif);

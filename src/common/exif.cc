@@ -5600,6 +5600,23 @@ dt_colorspaces_color_profile_type_t dt_exif_get_color_space(const uint8_t *data,
   }
 }
 
+dt_image_orientation_t dt_exif_get_orientation(const uint8_t *data, const size_t size)
+{
+  try
+  {
+    Exiv2::ExifData exif;
+    Exiv2::ExifParser::decode(exif, data, size);
+    const auto tag = exif.findKey(Exiv2::ExifKey("Exif.Image.Orientation"));
+    if(tag != exif.end() && tag->count())
+      return dt_image_orientation_to_flip_bits(tag->toLong());
+  }
+  catch(const Exiv2::AnyError &error)
+  {
+    dt_print(DT_DEBUG_IMAGEIO, "[exiv2] could not read preview orientation: %s\n", error.what());
+  }
+  return ORIENTATION_NONE;
+}
+
 void dt_exif_get_basic_data(const uint8_t *data,
                             const size_t size,
                             dt_image_basic_exif_t *basic_exif)

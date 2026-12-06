@@ -407,7 +407,7 @@ static boolean marker_is_icc(jpeg_saved_marker_ptr marker)
  * return FALSE.  You might want to issue an error message instead.
  */
 
-static boolean read_icc_profile(const j_decompress_ptr dinfo,
+static boolean read_icc_profile(const struct jpeg_decompress_struct *dinfo,
                                 JOCTET **icc_data_ptr,
                                 unsigned int *icc_data_len)
 {
@@ -719,22 +719,39 @@ int dt_imageio_jpeg_read(dt_imageio_jpeg_t *jpg, uint8_t *out)
 
 int dt_imageio_jpeg_read_profile(dt_imageio_jpeg_t *jpg, uint8_t **out)
 {
-  unsigned int length = 0;
-  boolean res = read_icc_profile(&(jpg->dinfo), out, &length);
+  const int length = dt_imageio_jpeg_copy_profile(jpg, out);
   jpeg_destroy_decompress(&(jpg->dinfo));
   fclose(jpg->f);
-  return res ? length : 0;
+  return length;
+}
+
+int dt_imageio_jpeg_copy_profile(const dt_imageio_jpeg_t *jpg, uint8_t **out)
+{
+  unsigned int length = 0;
+  return read_icc_profile(&jpg->dinfo, out, &length) ? length : 0;
+}
+
+static jpeg_saved_marker_ptr _get_exif_marker(const dt_imageio_jpeg_t *jpg)
+{
+  for(jpeg_saved_marker_ptr marker = jpg->dinfo.marker_list; marker; marker = marker->next)
+    if(marker->marker == EXIF_MARKER && marker->data_length > 6
+       && !memcmp(marker->data, "Exif\0\0", 6))
+      return marker;
+  return NULL;
 }
 
 dt_colorspaces_color_profile_type_t dt_imageio_jpeg_read_color_space(dt_imageio_jpeg_t *jpg)
 {
-  for(jpeg_saved_marker_ptr marker = jpg->dinfo.marker_list; marker != NULL; marker = marker->next)
-  {
-    if(marker->marker == EXIF_MARKER && marker->data_length > 6)
-      return dt_exif_get_color_space(marker->data + 6, marker->data_length - 6);
-  }
+  const jpeg_saved_marker_ptr marker = _get_exif_marker(jpg);
+  return marker ? dt_exif_get_color_space(marker->data + 6, marker->data_length - 6)
+                : DT_COLORSPACE_DISPLAY;
+}
 
-  return DT_COLORSPACE_DISPLAY; // nothing embedded
+dt_image_orientation_t dt_imageio_jpeg_read_orientation(const dt_imageio_jpeg_t *jpg)
+{
+  const jpeg_saved_marker_ptr marker = _get_exif_marker(jpg);
+  return marker ? dt_exif_get_orientation(marker->data + 6, marker->data_length - 6)
+                : ORIENTATION_NONE;
 }
 
 dt_imageio_retval_t dt_imageio_open_jpeg(dt_image_t *img,
