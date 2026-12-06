@@ -116,8 +116,19 @@ static void setup_read_exif(j_decompress_ptr cinfo)
 }
 
 
-int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_jpeg_t *jpg)
+int dt_imageio_jpeg_decompress_header_scaled(const void *in, size_t length,
+                                            dt_imageio_jpeg_t *jpg, const unsigned int max_edge)
 {
+  struct dt_imageio_jpeg_error_mgr jerr;
+  jpg->dinfo.err = jpeg_std_error(&jerr.pub);
+  jerr.pub.error_exit = dt_imageio_jpeg_error_exit;
+  jpg->dinfo.mem = NULL;
+  if(setjmp(jerr.setjmp_buffer))
+  {
+    jpeg_destroy_decompress(&jpg->dinfo);
+    return 1;
+  }
+
   jpeg_create_decompress(&(jpg->dinfo));
   jpg->src.init_source = dt_imageio_jpeg_init_source;
   jpg->src.fill_input_buffer = dt_imageio_jpeg_fill_input_buffer;
@@ -126,15 +137,6 @@ int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_
   jpg->src.term_source = dt_imageio_jpeg_term_source;
   jpg->src.next_input_byte = (JOCTET *)in;
   jpg->src.bytes_in_buffer = length;
-
-  struct dt_imageio_jpeg_error_mgr jerr;
-  jpg->dinfo.err = jpeg_std_error(&jerr.pub);
-  jerr.pub.error_exit = dt_imageio_jpeg_error_exit;
-  if(setjmp(jerr.setjmp_buffer))
-  {
-    jpeg_destroy_decompress(&(jpg->dinfo));
-    return 1;
-  }
 
   jpg->dinfo.src = &(jpg->src);
   setup_read_exif(&(jpg->dinfo));
@@ -147,17 +149,32 @@ int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_
   jpg->dinfo.out_color_space = JCS_RGB;
   jpg->dinfo.out_color_components = 3;
 #endif
-  // jpg->dinfo.buffered_image = TRUE;
-  jpg->width = jpg->dinfo.image_width;
-  jpg->height = jpg->dinfo.image_height;
+  if(max_edge)
+  {
+    // Power-of-two reductions are supported by libjpeg as well as libjpeg-turbo.
+    jpg->dinfo.scale_num = 1;
+    jpg->dinfo.scale_denom = 1;
+    const unsigned int edge = MAX(jpg->dinfo.image_width, jpg->dinfo.image_height);
+    while(jpg->dinfo.scale_denom < 8
+          && (edge + jpg->dinfo.scale_denom - 1) / jpg->dinfo.scale_denom > max_edge)
+      jpg->dinfo.scale_denom *= 2;
+  }
+  jpeg_calc_output_dimensions(&jpg->dinfo);
+  jpg->width = jpg->dinfo.output_width;
+  jpg->height = jpg->dinfo.output_height;
   return 0;
+}
+
+int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_jpeg_t *jpg)
+{
+  return dt_imageio_jpeg_decompress_header_scaled(in, length, jpg, 0);
 }
 
 #ifdef JCS_EXTENSIONS
 static int decompress_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
 {
   uint8_t *tmp = out;
-  while(jpg->dinfo.output_scanline < jpg->dinfo.image_height)
+  while(jpg->dinfo.output_scanline < jpg->dinfo.output_height)
   {
     if(jpeg_read_scanlines(&(jpg->dinfo), &tmp, 1) != 1)
     {
@@ -171,23 +188,19 @@ static int decompress_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
 
 static int decompress_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
 {
-  JSAMPROW row_pointer[1];
-  row_pointer[0] = (uint8_t *)dt_alloc_align(64, (size_t)jpg->dinfo.output_width * jpg->dinfo.num_components);
+  struct jpeg_decompress_struct *info = &jpg->dinfo;
+  JSAMPARRAY row = (*info->mem->alloc_sarray)((j_common_ptr)info, JPOOL_IMAGE,
+                                            info->output_width * info->output_components, 1);
   uint8_t *tmp = out;
-  while(jpg->dinfo.output_scanline < jpg->dinfo.image_height)
+  while(info->output_scanline < info->output_height)
   {
-    if(jpeg_read_scanlines(&(jpg->dinfo), row_pointer, 1) != 1)
+    if(jpeg_read_scanlines(info, row, 1) != 1) return 1;
+    for(unsigned int i = 0; i < info->output_width; i++)
     {
-      dt_free_align(row_pointer[0]);
-      return 1;
-    }
-    for(unsigned int i = 0; i < jpg->dinfo.image_width; i++)
-    {
-      for(int k = 0; k < 3; k++) tmp[4 * i + k] = row_pointer[0][3 * i + k];
+      for(int k = 0; k < 3; k++) tmp[4 * i + k] = row[0][3 * i + k];
     }
     tmp += 4 * jpg->width;
   }
-  dt_free_align(row_pointer[0]);
   return 0;
 }
 
@@ -213,6 +226,7 @@ int dt_imageio_jpeg_decompress(dt_imageio_jpeg_t *jpg, uint8_t *out)
     if(jpg->dinfo.out_color_space == JCS_EXT_RGBX && jpg->dinfo.out_color_components == 4)
     {
       // ok, no JCS_EXTENSIONS, fall-back to slow plain code.
+      jpg->dinfo.out_color_space = JCS_RGB;
       jpg->dinfo.out_color_components = 3;
       jpg->dinfo.out_color_space = JCS_RGB;
       jcs_alpha_valid = 0;
@@ -234,17 +248,15 @@ int dt_imageio_jpeg_decompress(dt_imageio_jpeg_t *jpg, uint8_t *out)
   }
 
 #ifdef JCS_EXTENSIONS
-  if(jcs_alpha_valid)
-  {
-    if(decompress_jsc(jpg, out)) return 1;
-  }
-  else
-  {
-    if(decompress_plain(jpg, out)) return 1;
-  }
+  const int result = jcs_alpha_valid ? decompress_jsc(jpg, out) : decompress_plain(jpg, out);
 #else
-  if(decompress_plain(jpg, out)) return 1;
+  const int result = decompress_plain(jpg, out);
 #endif
+  if(result)
+  {
+    jpeg_destroy_decompress(&jpg->dinfo);
+    return 1;
+  }
 
   if(setjmp(jerr.setjmp_buffer))
   {

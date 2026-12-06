@@ -14,8 +14,12 @@ other upstream settings. Reset JPEG match to fit the new
 preview. The result is a global color transform, and the camera's local contrast
 and sharpening are outside the scope of the fit.
 
+Ordinary history copy skips JPEG match because its fit belongs to the source
+photo. An explicit full or selective history copy can still include the fit.
+
 The fitting job runs in darktable and uses its RAW preview, LibRaw and Exiv2
 preview readers, JPEG decoder, orientation handling, and color profiles.
+Large embedded JPEGs are downsampled during decode to limit fitting memory.
 OpenCV aligns the previews and Eigen solves the color fit. The fitted 17³ RGB
 grid lives in darktable's regular edit history and in the regular XMP sidecar
 if sidecar writing is enabled. No separate LUT, intermediate image, or match
@@ -29,7 +33,8 @@ prototype use the same history parameters.
 This branch is based on darktable 4.6.1. Use a dedicated install prefix and a
 separate darktable library and configuration to try the branch.
 
-On Ubuntu, install the build tools and development libraries together.
+JPEG match is disabled by default. To enable it on Ubuntu, install the build
+tools and development libraries together.
 
 ```sh
 sudo apt install build-essential cmake git pkg-config perl gettext intltool \
@@ -38,13 +43,22 @@ sudo apt install build-essential cmake git pkg-config perl gettext intltool \
   libcurl4-openssl-dev libpng-dev libtiff-dev liblcms2-dev libjson-glib-dev \
   librsvg2-dev libexiv2-dev libopencv-dev libeigen3-dev
 git submodule update --init --recursive
-./build.sh --prefix "$PWD/install" --install
+./build.sh --enable-jpeg-match --prefix "$PWD/install" --install
 ```
 
-If you already built the Python-based version, install `libopencv-dev` and
-`libeigen3-dev` and rerun `build.sh` with your previous prefix. Launch the
-compiled application directly. Use the prefix you passed to `build.sh` for
-`prefix` below.
+OpenCV and Eigen are needed only when building with JPEG match enabled. For
+a build without JPEG match, use a separate build directory and install prefix
+so an installed JPEG match plugin from an earlier build stays out of that
+installation.
+
+```sh
+./build.sh --disable-jpeg-match --build-dir "$PWD/build-no-jpeg-match" \
+  --prefix "$PWD/install-no-jpeg-match" --install
+```
+
+The equivalent CMake setting is `-DUSE_JPEG_MATCH=ON` or
+`-DUSE_JPEG_MATCH=OFF`. Launch the compiled application directly. Use the
+prefix you passed to `build.sh` for `prefix` below.
 
 ```sh
 prefix="$PWD/install"

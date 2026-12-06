@@ -48,6 +48,9 @@ typedef struct dt_imageio_jpeg_t
 
 /** reads the header and fills width/height in jpg struct. */
 int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_jpeg_t *jpg);
+/** uses a JPEG decode scale targeting max_edge and reports the decoded dimensions. */
+int dt_imageio_jpeg_decompress_header_scaled(const void *in, size_t length,
+                                            dt_imageio_jpeg_t *jpg, unsigned int max_edge);
 /** reads the whole image to the out buffer, which has to be large enough. */
 int dt_imageio_jpeg_decompress(dt_imageio_jpeg_t *jpg, uint8_t *out);
 /** compresses in to out buffer with given quality (0..100). out buffer must be large enough. returns actual

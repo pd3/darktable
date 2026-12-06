@@ -35,7 +35,7 @@ CMAKE_OPTIONS_FROM_CMDLINE=""
 
 PRINT_HELP=0
 
-FEATURES="CAMERA COLORD GAME GRAPHICSMAGICK IMAGEMAGICK JXL KWALLET LIBSECRET LUA MAC_INTEGRATION MAP NLS OPENCL OPENEXR OPENMP UNITY WEBP"
+FEATURES="CAMERA COLORD GAME GRAPHICSMAGICK IMAGEMAGICK JPEG_MATCH JXL KWALLET LIBSECRET LUA MAC_INTEGRATION MAP NLS OPENCL OPENEXR OPENMP UNITY WEBP"
 
 # prepare a lowercase version with a space before and after
 # it's very important for parse_feature, has no impact in for loop expansions
@@ -47,7 +47,7 @@ FEATURES_=$(for i in $FEATURES ; do printf " $(printf $i|tr A-Z a-z) "; done)
 
 parse_feature()
 {
-	local feature="$1"
+	local feature="${1//-/_}"
 	local value="$2"
 
 	if printf "$FEATURES_" | grep -q " $feature " ; then
@@ -183,7 +183,7 @@ Features:
 By default cmake will enable the features it autodetects on the build machine.
 Specifying the option on the command line forces the feature on or off.
 All these options have a --disable-* equivalent.
-$(for i in $FEATURES_ ; do printf "    --enable-$i\n"; done)
+$(for i in $FEATURES_ ; do printf "    --enable-${i//_/-}\n"; done)
 
 Extra:
 -h --help                Print help message

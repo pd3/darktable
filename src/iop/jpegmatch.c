@@ -67,7 +67,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_ONE_INSTANCE;
+  return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,

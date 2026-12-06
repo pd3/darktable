@@ -68,7 +68,8 @@ guint8 *dt_jpegmatch_load_reference(const char *filename, int *width, int *heigh
   gsize size = 0;
   const uint8_t *data = g_bytes_get_data(jpeg_data, &size);
   dt_imageio_jpeg_t jpeg = { 0 };
-  if(dt_imageio_jpeg_decompress_header(data, size, &jpeg))
+  // Keep enough detail for alignment while avoiding a full-size decode.
+  if(dt_imageio_jpeg_decompress_header_scaled(data, size, &jpeg, 2560))
   {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
                         _("could not read the embedded JPEG header"));
