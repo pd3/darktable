@@ -26,7 +26,15 @@ if sidecar writing is enabled. No separate LUT, intermediate image, or match
 directory is generated.
 The fitter converts embedded ICC profiles and JPEGs tagged Adobe RGB to sRGB.
 It assumes sRGB if color metadata is absent. Saved matches from the earlier
-prototype use the same history parameters.
+prototype can still be opened.
+
+When the export includes **develop history**, the module's **embedded history**
+setting controls how the fit is stored in the exported file. **Compact (16-bit)**
+is the default and keeps the grid with reduced precision. **Full precision
+(32-bit)** stores the exact fit and can exceed the JPEG metadata size limit.
+**Omit JPEG match** leaves the fit out of the exported history and keeps the
+other history entries. The choice is saved with each edit. Every option renders
+with the full fit, which is also stored in the library and RAW sidecar.
 
 ## Build and run the experimental version
 

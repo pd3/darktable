@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
 #include "common/image.h"
 #include "common/iop_profile.h"
@@ -9,15 +10,9 @@
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 
-#include "iop/jpegmatch_fit.h"
+#include "iop/jpegmatch_params.h"
 
-DT_MODULE_INTROSPECTION(1, dt_iop_jpegmatch_params_t)
-
-typedef struct dt_iop_jpegmatch_params_t
-{
-  int fitted;
-  float grid[GRID_VALUES];
-} dt_iop_jpegmatch_params_t;
+DT_MODULE_INTROSPECTION(3, dt_iop_jpegmatch_params_t)
 
 typedef struct dt_jpegmatch_request_t dt_jpegmatch_request_t;
 
@@ -27,6 +22,7 @@ typedef struct dt_jpegmatch_gui_t
   dt_iop_module_t *module;
   GtkWidget *label;
   GtkWidget *retry;
+  GtkWidget *export_history;
   dt_imgid_t failed_image;
   dt_jpegmatch_request_t *request;
 } dt_jpegmatch_gui_t;
@@ -68,6 +64,35 @@ int default_group()
 int flags()
 {
   return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY;
+}
+
+int legacy_params(dt_iop_module_t *self,
+                  const void *const old_params,
+                  const int old_version,
+                  void **new_params,
+                  int32_t *new_params_size,
+                  int *new_version)
+{
+  if(old_version != 1 && old_version != 2) return 1;
+
+  dt_iop_jpegmatch_params_t *params = calloc(1, sizeof(*params));
+  if(old_version == 1)
+  {
+    const dt_jpegmatch_params_v1_t *old = old_params;
+    params->fitted = old->fitted;
+    memcpy(params->grid, old->grid, sizeof(params->grid));
+  }
+  else
+  {
+    const dt_jpegmatch_params_v2_t *old = old_params;
+    params->fitted = old->fitted;
+    dt_jpegmatch_expand_grid(old, params->grid);
+  }
+  params->export_history = DT_JPEGMATCH_EXPORT_COMPACT;
+  *new_params = params;
+  *new_params_size = sizeof(*params);
+  *new_version = 3;
+  return 0;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -342,10 +367,21 @@ static void _retry(GtkButton *button, gpointer user_data)
   dt_dev_reprocess_all(self->dev);
 }
 
+static void _export_history_changed(GtkWidget *widget, dt_iop_module_t *self)
+{
+  if(darktable.gui->reset) return;
+  dt_iop_jpegmatch_params_t *params = self->params;
+  const int setting = dt_bauhaus_combobox_get(widget);
+  if(setting < 0 || params->export_history == (dt_jpegmatch_export_t)setting) return;
+  params->export_history = setting;
+  dt_dev_add_history_item_target(self->dev, self, FALSE, widget);
+}
+
 void gui_update(dt_iop_module_t *self)
 {
   dt_jpegmatch_gui_t *gui = (dt_jpegmatch_gui_t *)self->gui_data;
   const dt_iop_jpegmatch_params_t *params = self->params;
+  dt_bauhaus_combobox_set_from_value(gui->export_history, params->export_history);
   const dt_imgid_t imgid = self->dev->image_storage.id;
   dt_iop_gui_enter_critical_section(self);
   if(gui->request && gui->request->imgid != imgid) _cancel_fit(gui->request);
@@ -388,6 +424,18 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_no_show_all(gui->retry, TRUE);
   gtk_box_pack_start(GTK_BOX(self->widget), gui->retry, FALSE, FALSE, 0);
   g_signal_connect(gui->retry, "clicked", G_CALLBACK(_retry), self);
+  gui->export_history = dt_bauhaus_combobox_new(self);
+  dt_action_t *action = dt_bauhaus_widget_set_label(gui->export_history, NULL, N_("embedded history"));
+  dt_introspection_field_t *field = self->so->get_f("export_history");
+  dt_bauhaus_combobox_add_introspection(gui->export_history, action, field->Enum.values,
+                                        DT_JPEGMATCH_EXPORT_COMPACT, DT_JPEGMATCH_EXPORT_OMIT);
+  dt_bauhaus_combobox_set_default(gui->export_history, DT_JPEGMATCH_EXPORT_COMPACT);
+  gtk_box_pack_start(GTK_BOX(self->widget), gui->export_history, FALSE, FALSE, 0);
+  g_signal_connect(gui->export_history, "value-changed", G_CALLBACK(_export_history_changed), self);
+  gtk_widget_set_tooltip_text(gui->export_history,
+                             _("Size of the JPEG match fit when develop history is embedded in an export. "
+                               "Compact reduces the precision of the embedded grid. "
+                               "All options use the original fit for rendered pixels and the RAW sidecar."));
 }
 
 void gui_cleanup(dt_iop_module_t *self)

@@ -86,6 +86,8 @@ if(USE_JPEG_MATCH)
   find_package(OpenCV 4.4 REQUIRED COMPONENTS core imgproc features2d calib3d)
   find_package(Eigen3 3.3 REQUIRED NO_MODULE)
   add_iop(jpegmatch "jpegmatch.c" "jpegmatch_fit.cc" "jpegmatch_reference.c" DEFAULT_VISIBLE)
+  add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/introspection_jpegmatch.c
+                     APPEND DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/jpegmatch_params.h)
   target_compile_features(jpegmatch PRIVATE cxx_std_17)
   # Fitting already runs on a background worker alongside the pixelpipes.
   target_compile_definitions(jpegmatch PRIVATE EIGEN_DONT_PARALLELIZE)
