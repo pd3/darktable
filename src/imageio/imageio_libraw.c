@@ -29,6 +29,7 @@
 #include "imageio_rawspeed.h" // for dt_rawspeed_crop_dcraw_filters
 
 #include <libraw/libraw.h>
+#include <gio/gio.h>
 
 #include <inttypes.h>
 #include <memory.h>
@@ -524,6 +525,61 @@ static unsigned _mod(const int a, const unsigned m)
   return r < 0 ? (unsigned)(r + (int)m) : (unsigned)r;
 }
 
+static int _open_raw(libraw_data_t *raw, const char *filename)
+{
+#if defined(_WIN32) && (defined(UNICODE) || defined(_UNICODE))
+  g_autofree wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
+  return wfilename ? libraw_open_wfile(raw, wfilename) : LIBRAW_IO_ERROR;
+#else
+  return libraw_open_file(raw, filename);
+#endif
+}
+
+GBytes *dt_imageio_libraw_extract_jpeg(const char *filename, GError **error)
+{
+  libraw_data_t *raw = libraw_init(0);
+  if(!raw)
+  {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, _("could not initialize LibRaw"));
+    return NULL;
+  }
+
+  GBytes *jpeg = NULL;
+  const int opened = _open_raw(raw, filename);
+  const int result = opened == LIBRAW_SUCCESS ? libraw_unpack_thumb(raw) : opened;
+  if(result != LIBRAW_SUCCESS)
+  {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                opened == LIBRAW_SUCCESS ? _("LibRaw could not extract a preview (%s)")
+                                         : _("LibRaw could not open the RAW file (%s)"),
+                libraw_strerror(result));
+  }
+  else if(raw->thumbnail.tformat != LIBRAW_THUMBNAIL_JPEG || !raw->thumbnail.thumb
+          || !raw->thumbnail.tlength)
+  {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                        _("LibRaw found a preview, but it is not a JPEG"));
+  }
+  else
+  {
+    int status = LIBRAW_SUCCESS;
+    libraw_processed_image_t *preview = libraw_dcraw_make_mem_thumb(raw, &status);
+    if(preview)
+    {
+      jpeg = g_bytes_new(preview->data, preview->data_size);
+      libraw_dcraw_clear_mem(preview);
+    }
+    else
+    {
+      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                  _("LibRaw could not prepare the embedded JPEG (%s)"), libraw_strerror(status));
+    }
+  }
+
+  libraw_close(raw);
+  return jpeg;
+}
+
 static void _set_black_levels(dt_image_t *img, const libraw_data_t *raw)
 {
   const unsigned *cblack = raw->rawdata.color.cblack;
@@ -617,13 +673,7 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   if(!raw)
     return fallback ? DT_IMAGEIO_UNSUPPORTED_FORMAT : DT_IMAGEIO_LOAD_FAILED;
 
-#if defined(_WIN32) && (defined(UNICODE) || defined(_UNICODE))
-  wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
-  libraw_err = libraw_open_wfile(raw, wfilename);
-  g_free(wfilename);
-#else
-  libraw_err = libraw_open_file(raw, filename);
-#endif
+  libraw_err = _open_raw(raw, filename);
 
   if(fallback)
   {

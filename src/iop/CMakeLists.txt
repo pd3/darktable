@@ -87,6 +87,19 @@ add_iop(colorin "colorin.c" DEFAULT_VISIBLE)
 # Lab function into a reciprocal multiply.
 target_compile_options(colorin PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(colorout "colorout.c")
+if(USE_JPEG_MATCH)
+  if(NOT USE_OPENCV OR NOT OpenCV_FOUND)
+    message(FATAL_ERROR "JPEG match requires OpenCV. Enable USE_OPENCV and install the OpenCV development libraries.")
+  endif()
+  find_package(Eigen3 3.3 REQUIRED NO_MODULE)
+  add_iop(jpegmatch "jpegmatch.c" "jpegmatch_fit.cc" "jpegmatch_reference.c" DEFAULT_VISIBLE)
+  add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/introspection_jpegmatch.c
+                     APPEND DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/jpegmatch_params.h)
+  # Fitting already runs on a background worker alongside the pixelpipes.
+  target_compile_definitions(jpegmatch PRIVATE EIGEN_DONT_PARALLELIZE)
+  target_link_libraries(jpegmatch Eigen3::Eigen ${OpenCV_LIBS})
+endif()
+
 add_iop(colorchecker "colorchecker.c")
 add_iop(clipping "clipping.c" DEFAULT_VISIBLE)
 add_iop(enlargecanvas "enlargecanvas.c")

@@ -67,6 +67,8 @@ static const char *dt_supported_extensions[] __attribute__((unused)) = {"@DT_SUP
 #define ASAN_UNPOISON_MEMORY_REGION(addr, size) ((void)(addr), (void)(size))
 #endif
 
+#cmakedefine USE_JPEG_MATCH 1
+
 #cmakedefine HAVE_CPUID_H 1
 #cmakedefine HAVE___GET_CPUID 1
 #cmakedefine HAVE_PTHREAD_NP_H 1

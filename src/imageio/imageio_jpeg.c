@@ -113,8 +113,19 @@ static void setup_read_exif(j_decompress_ptr cinfo)
 }
 
 
-int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_jpeg_t *jpg)
+int dt_imageio_jpeg_decompress_header_scaled(const void *in, size_t length,
+                                            dt_imageio_jpeg_t *jpg, const unsigned int max_edge)
 {
+  struct dt_imageio_jpeg_error_mgr jerr;
+  jpg->dinfo.err = jpeg_std_error(&jerr.pub);
+  jerr.pub.error_exit = dt_imageio_jpeg_error_exit;
+  jpg->dinfo.mem = NULL;
+  if(setjmp(jerr.setjmp_buffer))
+  {
+    jpeg_destroy_decompress(&jpg->dinfo);
+    return 1;
+  }
+
   jpeg_create_decompress(&(jpg->dinfo));
   jpg->src.init_source = dt_imageio_jpeg_init_source;
   jpg->src.fill_input_buffer = dt_imageio_jpeg_fill_input_buffer;
@@ -123,15 +134,6 @@ int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_
   jpg->src.term_source = dt_imageio_jpeg_term_source;
   jpg->src.next_input_byte = (JOCTET *)in;
   jpg->src.bytes_in_buffer = length;
-
-  struct dt_imageio_jpeg_error_mgr jerr;
-  jpg->dinfo.err = jpeg_std_error(&jerr.pub);
-  jerr.pub.error_exit = dt_imageio_jpeg_error_exit;
-  if(setjmp(jerr.setjmp_buffer))
-  {
-    jpeg_destroy_decompress(&(jpg->dinfo));
-    return 1;
-  }
 
   jpg->dinfo.src = &(jpg->src);
   setup_read_exif(&(jpg->dinfo));
@@ -144,17 +146,32 @@ int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_
   jpg->dinfo.out_color_space = JCS_RGB;
   jpg->dinfo.out_color_components = 3;
 #endif
-  // jpg->dinfo.buffered_image = TRUE;
-  jpg->width = jpg->dinfo.image_width;
-  jpg->height = jpg->dinfo.image_height;
+  if(max_edge)
+  {
+    // Power-of-two reductions are supported by libjpeg as well as libjpeg-turbo.
+    jpg->dinfo.scale_num = 1;
+    jpg->dinfo.scale_denom = 1;
+    const unsigned int edge = MAX(jpg->dinfo.image_width, jpg->dinfo.image_height);
+    while(jpg->dinfo.scale_denom < 8
+          && (edge + jpg->dinfo.scale_denom - 1) / jpg->dinfo.scale_denom > max_edge)
+      jpg->dinfo.scale_denom *= 2;
+  }
+  jpeg_calc_output_dimensions(&jpg->dinfo);
+  jpg->width = jpg->dinfo.output_width;
+  jpg->height = jpg->dinfo.output_height;
   return 0;
+}
+
+int dt_imageio_jpeg_decompress_header(const void *in, size_t length, dt_imageio_jpeg_t *jpg)
+{
+  return dt_imageio_jpeg_decompress_header_scaled(in, length, jpg, 0);
 }
 
 #ifdef JCS_EXTENSIONS
 static int decompress_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
 {
   uint8_t *tmp = out;
-  while(jpg->dinfo.output_scanline < jpg->dinfo.image_height)
+  while(jpg->dinfo.output_scanline < jpg->dinfo.output_height)
   {
     if(jpeg_read_scanlines(&(jpg->dinfo), &tmp, 1) != 1)
     {
@@ -168,25 +185,19 @@ static int decompress_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
 
 static int decompress_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
 {
-  JSAMPROW row_pointer[1];
-  row_pointer[0] = (uint8_t *)dt_alloc_aligned((size_t)jpg->dinfo.output_width * jpg->dinfo.num_components);
-  if(!row_pointer[0])
-    return 1;
+  struct jpeg_decompress_struct *info = &jpg->dinfo;
+  JSAMPARRAY row = (*info->mem->alloc_sarray)((j_common_ptr)info, JPOOL_IMAGE,
+                                            info->output_width * info->output_components, 1);
   uint8_t *tmp = out;
-  while(jpg->dinfo.output_scanline < jpg->dinfo.image_height)
+  while(info->output_scanline < info->output_height)
   {
-    if(jpeg_read_scanlines(&(jpg->dinfo), row_pointer, 1) != 1)
+    if(jpeg_read_scanlines(info, row, 1) != 1) return 1;
+    for(unsigned int i = 0; i < info->output_width; i++)
     {
-      dt_free_align(row_pointer[0]);
-      return 1;
-    }
-    for(unsigned int i = 0; i < jpg->dinfo.image_width; i++)
-    {
-      for(int k = 0; k < 3; k++) tmp[4 * i + k] = row_pointer[0][3 * i + k];
+      for(int k = 0; k < 3; k++) tmp[4 * i + k] = row[0][3 * i + k];
     }
     tmp += 4 * jpg->width;
   }
-  dt_free_align(row_pointer[0]);
   return 0;
 }
 
@@ -233,17 +244,15 @@ int dt_imageio_jpeg_decompress(dt_imageio_jpeg_t *jpg, uint8_t *out)
   }
 
 #ifdef JCS_EXTENSIONS
-  if(jcs_alpha_valid)
-  {
-    if(decompress_jsc(jpg, out)) return 1;
-  }
-  else
-  {
-    if(decompress_plain(jpg, out)) return 1;
-  }
+  const int result = jcs_alpha_valid ? decompress_jsc(jpg, out) : decompress_plain(jpg, out);
 #else
-  if(decompress_plain(jpg, out)) return 1;
+  const int result = decompress_plain(jpg, out);
 #endif
+  if(result)
+  {
+    jpeg_destroy_decompress(&jpg->dinfo);
+    return 1;
+  }
 
   if(setjmp(jerr.setjmp_buffer))
   {
@@ -406,7 +415,7 @@ static boolean marker_is_icc(jpeg_saved_marker_ptr marker)
  * return FALSE.  You might want to issue an error message instead.
  */
 
-static boolean read_icc_profile(const j_decompress_ptr dinfo,
+static boolean read_icc_profile(const struct jpeg_decompress_struct *dinfo,
                                 JOCTET **icc_data_ptr,
                                 unsigned int *icc_data_len)
 {
@@ -725,22 +734,39 @@ int dt_imageio_jpeg_read(dt_imageio_jpeg_t *jpg, uint8_t *out)
 
 int dt_imageio_jpeg_read_profile(dt_imageio_jpeg_t *jpg, uint8_t **out)
 {
-  unsigned int length = 0;
-  boolean res = read_icc_profile(&(jpg->dinfo), out, &length);
+  const int length = dt_imageio_jpeg_copy_profile(jpg, out);
   jpeg_destroy_decompress(&(jpg->dinfo));
   fclose(jpg->f);
-  return res ? length : 0;
+  return length;
+}
+
+int dt_imageio_jpeg_copy_profile(const dt_imageio_jpeg_t *jpg, uint8_t **out)
+{
+  unsigned int length = 0;
+  return read_icc_profile(&jpg->dinfo, out, &length) ? length : 0;
+}
+
+static jpeg_saved_marker_ptr _get_exif_marker(const dt_imageio_jpeg_t *jpg)
+{
+  for(jpeg_saved_marker_ptr marker = jpg->dinfo.marker_list; marker; marker = marker->next)
+    if(marker->marker == EXIF_MARKER && marker->data_length > 6
+       && !memcmp(marker->data, "Exif\0\0", 6))
+      return marker;
+  return NULL;
 }
 
 dt_colorspaces_color_profile_type_t dt_imageio_jpeg_read_color_space(dt_imageio_jpeg_t *jpg)
 {
-  for(jpeg_saved_marker_ptr marker = jpg->dinfo.marker_list; marker != NULL; marker = marker->next)
-  {
-    if(marker->marker == EXIF_MARKER && marker->data_length > 6)
-      return dt_exif_get_color_space(marker->data + 6, marker->data_length - 6);
-  }
+  const jpeg_saved_marker_ptr marker = _get_exif_marker(jpg);
+  return marker ? dt_exif_get_color_space(marker->data + 6, marker->data_length - 6)
+                : DT_COLORSPACE_DISPLAY;
+}
 
-  return DT_COLORSPACE_DISPLAY; // nothing embedded
+dt_image_orientation_t dt_imageio_jpeg_read_orientation(const dt_imageio_jpeg_t *jpg)
+{
+  const jpeg_saved_marker_ptr marker = _get_exif_marker(jpg);
+  return marker ? dt_exif_get_orientation(marker->data + 6, marker->data_length - 6)
+                : ORIENTATION_NONE;
 }
 
 dt_imageio_retval_t dt_imageio_open_jpeg(dt_image_t *img,

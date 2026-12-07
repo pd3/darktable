@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -79,6 +80,7 @@ using namespace std;
 #include "develop/masks.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_jpeg.h"
+#include "iop/jpegmatch_params.h"
 
 #define DT_XMP_EXIF_VERSION 5
 
@@ -5572,12 +5574,106 @@ static void _xmp_add_new(Exiv2::XmpData &xmpData, const char *key, const T &valu
   xmpData.add(Exiv2::XmpKey(key), &v);
 }
 
-// add history metadata to XmpData
-static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
-                                const dt_imgid_t imgid,
-                                int history_end)
+static dt_jpegmatch_export_t _jpegmatch_export_settings(const dt_imgid_t imgid,
+                                                        const int history_end,
+                                                        std::vector<int> &history_steps)
 {
   sqlite3_stmt *stmt;
+  DT_DEBUG_SQLITE3_PREPARE_V2(
+      dt_database_get(darktable.db),
+      "SELECT num, module, op_params, enabled FROM main.history"
+      " WHERE imgid = ?1 AND operation = 'jpegmatch' ORDER BY num",
+      -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+
+  dt_jpegmatch_export_t setting = DT_JPEGMATCH_EXPORT_COMPACT;
+  std::vector<int> redundant_steps;
+  std::vector<unsigned char> last_fit;
+  int last_enabled = -1;
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const int num = sqlite3_column_int(stmt, 0);
+    const int version = sqlite3_column_int(stmt, 1);
+    const int size = sqlite3_column_bytes(stmt, 2);
+    const auto *params = static_cast<const unsigned char *>(sqlite3_column_blob(stmt, 2));
+    const bool current_params = version == 3 && size == sizeof(dt_iop_jpegmatch_params_t);
+    history_steps.push_back(num);
+
+    if(history_end < 0 || num < history_end)
+    {
+      setting = DT_JPEGMATCH_EXPORT_COMPACT;
+      if(current_params)
+        memcpy(&setting, params + offsetof(dt_iop_jpegmatch_params_t, export_history), sizeof(setting));
+    }
+
+    // Export preferences are stored in the edit history. Avoid embedding another
+    // copy of the same fit when only the export preference was changed.
+    const int enabled = sqlite3_column_int(stmt, 3);
+    if(current_params || (version == 1 && size == sizeof(dt_jpegmatch_params_v1_t)))
+    {
+      const auto *fit_end = params + sizeof(dt_jpegmatch_params_v1_t);
+      if(enabled == last_enabled && std::equal(last_fit.begin(), last_fit.end(), params, fit_end))
+        redundant_steps.push_back(num);
+      else
+        last_fit.assign(params, fit_end);
+    }
+    else
+      last_fit.clear();
+    last_enabled = enabled;
+  }
+  sqlite3_finalize(stmt);
+  if(setting != DT_JPEGMATCH_EXPORT_OMIT) history_steps.swap(redundant_steps);
+  return setting;
+}
+
+static char *_jpegmatch_compact_xmp(const void *blob, const int size, int32_t &version)
+{
+  if(version == 2 && size == sizeof(dt_jpegmatch_params_v2_t))
+    return dt_exif_xmp_encode_internal(static_cast<const unsigned char *>(blob), size, NULL, TRUE);
+
+  if((version != 1 || size != sizeof(dt_jpegmatch_params_v1_t))
+     && (version != 3 || size != sizeof(dt_iop_jpegmatch_params_t)))
+    return nullptr;
+
+  dt_jpegmatch_params_v1_t source;
+  memcpy(&source, blob, sizeof(source)); // Versions 1 and 3 share the fitted flag and grid.
+  dt_jpegmatch_params_v2_t compact = {};
+  compact.fitted = source.fitted;
+  if(compact.fitted)
+  {
+    compact.minimum = compact.maximum = source.grid[0];
+    for(const float value : source.grid)
+    {
+      if(!std::isfinite(value)) return nullptr;
+      compact.minimum = std::min(compact.minimum, value);
+      compact.maximum = std::max(compact.maximum, value);
+    }
+    const double range = (double)compact.maximum - compact.minimum;
+    if(range > 0.0)
+      for(int i = 0; i < GRID_VALUES; i++)
+        compact.grid[i] = std::lround((source.grid[i] - (double)compact.minimum) * 65535.0 / range);
+  }
+
+  auto *encoded = dt_exif_xmp_encode_internal(reinterpret_cast<const unsigned char *>(&compact),
+                                             sizeof(compact), NULL, TRUE);
+  if(encoded) version = 2;
+  return encoded;
+}
+
+// add history metadata to XmpData
+static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
+                                  const dt_imgid_t imgid,
+                                  int history_end,
+                                  const bool exported = false)
+{
+  sqlite3_stmt *stmt;
+  std::vector<int> omitted_steps;
+  const auto jpegmatch_export = exported ? _jpegmatch_export_settings(imgid, history_end, omitted_steps)
+                                         : DT_JPEGMATCH_EXPORT_FULL;
+  const auto renumber = [&omitted_steps](const int step) {
+    const auto position = std::lower_bound(omitted_steps.begin(), omitted_steps.end(), step);
+    return step - static_cast<int>(position - omitted_steps.begin());
+  };
 
   // Masks:
   char key[1024];
@@ -5601,7 +5697,7 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    const int32_t mask_num = sqlite3_column_int(stmt, 8);
+    const int32_t mask_num = renumber(sqlite3_column_int(stmt, 8));
     const int32_t mask_id = sqlite3_column_int(stmt, 1);
     const int32_t mask_type = sqlite3_column_int(stmt, 2);
     const char *mask_name = (const char *)sqlite3_column_text(stmt, 3);
@@ -5666,7 +5762,7 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    const int32_t modversion = sqlite3_column_int(stmt, 0);
+    int32_t modversion = sqlite3_column_int(stmt, 0);
     const char *operation = (const char *)sqlite3_column_text(stmt, 1);
     const int32_t params_len = sqlite3_column_bytes(stmt, 2);
     const void *params_blob = sqlite3_column_blob(stmt, 2);
@@ -5681,11 +5777,18 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
 
     if(!operation) continue; // no op is fatal.
 
-    char *params = dt_exif_xmp_encode((const unsigned char *)params_blob, params_len, NULL);
+    char *params = nullptr;
+    if(!strcmp(operation, "jpegmatch"))
+    {
+      if(std::binary_search(omitted_steps.begin(), omitted_steps.end(), hist_num)) continue;
+      if(jpegmatch_export == DT_JPEGMATCH_EXPORT_COMPACT)
+        params = _jpegmatch_compact_xmp(params_blob, params_len, modversion);
+    }
+    if(!params) params = dt_exif_xmp_encode((const unsigned char *)params_blob, params_len, NULL);
 
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:num", num);
-    _xmp_add_new(xmpData, key, hist_num);
+    _xmp_add_new(xmpData, key, renumber(hist_num));
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:operation", num);
     _xmp_add_new(xmpData, key, operation);
@@ -5731,7 +5834,7 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
   if(history_end == -1)
     history_end = num - 1;
   else
-    history_end = MIN(history_end, num - 1); // safeguard for some old buggy libraries
+    history_end = MIN(renumber(history_end), num - 1); // safeguard for some old buggy libraries
 
   xmpData["Xmp.darktable.history_end"] = history_end;
 }
@@ -5998,7 +6101,8 @@ static void _set_xmp_dt_metadata(Exiv2::XmpData &xmpData,
 // stuff goes wrong.
 static void _exif_xmp_read_data(Exiv2::XmpData &xmpData,
                                 const dt_imgid_t imgid,
-                                const char *info)
+                                const char *info,
+                                const bool exported = false)
 {
   const double start = dt_get_debug_wtime();
   const int xmp_version = DT_XMP_EXIF_VERSION;
@@ -6101,7 +6205,7 @@ static void _exif_xmp_read_data(Exiv2::XmpData &xmpData,
     xmpData["Xmp.darktable.auto_presets_applied"] = 1;
   else
     xmpData["Xmp.darktable.auto_presets_applied"] = 0;
-  _set_xmp_dt_history(xmpData, imgid, history_end);
+  _set_xmp_dt_history(xmpData, imgid, history_end, exported);
 
   // We need to read the iop-order list
   xmpData["Xmp.darktable.iop_order_version"] = iop_order_version;
@@ -6264,7 +6368,7 @@ static void _exif_xmp_read_data_export(Exiv2::XmpData &xmpData,
       xmpData["Xmp.darktable.auto_presets_applied"] = 1;
     else
       xmpData["Xmp.darktable.auto_presets_applied"] = 0;
-    _set_xmp_dt_history(xmpData, imgid, history_end);
+    _set_xmp_dt_history(xmpData, imgid, history_end, true);
 
     // We need to read the iop-order list
     xmpData["Xmp.darktable.iop_order_version"] = iop_order_version;
@@ -6328,7 +6432,7 @@ char *dt_exif_xmp_read_string(const dt_imgid_t imgid)
 
     // Last but not least, attach what we have in DB to the XMP. In theory that should be
     // the same as what we just copied over from the sidecar file, but you never know ...
-    _exif_xmp_read_data(xmpData, imgid, "dt_exif_xmp_read_string");
+    _exif_xmp_read_data(xmpData, imgid, "dt_exif_xmp_read_string", true);
 
     // Serialize the xmp data and output the xmp packet
     std::string xmpPacket;
@@ -7090,6 +7194,23 @@ dt_colorspaces_color_profile_type_t dt_exif_get_color_space(const uint8_t *data,
              e.what());
     return DT_COLORSPACE_DISPLAY;
   }
+}
+
+dt_image_orientation_t dt_exif_get_orientation(const uint8_t *data, const size_t size)
+{
+  try
+  {
+    Exiv2::ExifData exif;
+    Exiv2::ExifParser::decode(exif, data, size);
+    const auto tag = exif.findKey(Exiv2::ExifKey("Exif.Image.Orientation"));
+    if(tag != exif.end() && tag->count())
+      return dt_image_orientation_to_flip_bits(tag->toLong());
+  }
+  catch(const Exiv2::AnyError &error)
+  {
+    dt_print(DT_DEBUG_IMAGEIO, "[exiv2] could not read preview orientation: %s\n", error.what());
+  }
+  return ORIENTATION_NONE;
 }
 
 void dt_exif_get_basic_data(const uint8_t *data,

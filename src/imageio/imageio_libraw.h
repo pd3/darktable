@@ -30,6 +30,7 @@ gboolean dt_libraw_lookup_makermodel(const char *maker,
 dt_imageio_retval_t dt_imageio_open_libraw(dt_image_t *img,
                                            const char *filename,
                                            dt_mipmap_buffer_t *buf);
+GBytes *dt_imageio_libraw_extract_jpeg(const char *filename, GError **error);
 
 // Called when RawSpeed failed to load a file (rawspeed_ret): loads it
 // via LibRaw if it is one of the formats LibRaw supports and RawSpeed
