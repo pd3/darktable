@@ -2,17 +2,19 @@
 
 JPEG match is an experimental darkroom processing module for RAW files with a
 camera JPEG embedded in the RAW. Open the photo in darkroom, search for
-**JPEG match**, and switch it on. The first fit runs in the background. After
-the match completes, use the module's power switch to compare the two looks.
-The same fit is reused for the full-resolution export and after the edit is
-reopened.
+**JPEG match**, and switch it on. The first fit appears in darktable's
+background jobs. Switch the module off to cancel a pending fit. After the
+match completes, use the power switch to compare the two looks. The same fit
+is reused for full-resolution exports and after the edit is reopened.
 
 The module matches the color and tone from the darkroom preview at the first
 activation. It accounts for the enabled processing up to JPEG match, including
 the tone mapper. The match stays fixed as you edit exposure, white balance, and
 other upstream settings. Reset JPEG match to fit the new
-preview. The result is a global color transform, and the camera's local contrast
-and sharpening are outside the scope of the fit.
+preview. The LUT is sampled in the camera JPEG's sRGB range. RGB values beyond
+that range carry their excess through the match in linear light. The result is
+a global color transform. The camera's local contrast and sharpening are
+outside the scope of the fit.
 
 Ordinary history copy skips JPEG match because its fit belongs to the source
 photo. An explicit full or selective history copy can still include the fit.

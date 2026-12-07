@@ -7,6 +7,7 @@
 #include "common/iop_profile.h"
 #include "control/control.h"
 #include "control/jobs.h"
+#include "control/signal.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
@@ -15,6 +16,12 @@
 #include "iop/jpegmatch_params.h"
 
 DT_MODULE_INTROSPECTION(3, dt_iop_jpegmatch_params_t)
+
+typedef struct dt_jpegmatch_global_t
+{
+  dt_iop_order_iccprofile_info_t *srgb;
+  dt_iop_order_iccprofile_info_t *linear_rgb;
+} dt_jpegmatch_global_t;
 
 typedef struct dt_jpegmatch_request_t dt_jpegmatch_request_t;
 
@@ -66,6 +73,30 @@ int default_group()
 int flags()
 {
   return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY;
+}
+
+static dt_iop_order_iccprofile_info_t *_new_builtin_profile(const dt_colorspaces_color_profile_type_t type)
+{
+  const dt_colorspaces_color_profile_t *profile =
+    dt_colorspaces_get_profile(type, "", DT_PROFILE_DIRECTION_ANY);
+  return profile ? dt_ioppr_new_profile_info(type, "", profile->profile, INTENT_PERCEPTUAL) : NULL;
+}
+
+void init_global(dt_iop_module_so_t *self)
+{
+  dt_jpegmatch_global_t *profiles = g_new0(dt_jpegmatch_global_t, 1);
+  profiles->srgb = _new_builtin_profile(DT_COLORSPACE_SRGB);
+  profiles->linear_rgb = _new_builtin_profile(DT_COLORSPACE_LIN_REC709);
+  self->data = profiles;
+}
+
+void cleanup_global(dt_iop_module_so_t *self)
+{
+  dt_jpegmatch_global_t *profiles = self->data;
+  dt_ioppr_free_profile_info(profiles->srgb);
+  dt_ioppr_free_profile_info(profiles->linear_rgb);
+  g_free(profiles);
+  self->data = NULL;
 }
 
 int legacy_params(dt_iop_module_t *self,
@@ -163,7 +194,7 @@ static void _finish(dt_jpegmatch_request_t *request, const float *grid, const ch
     dt_print(DT_DEBUG_ALWAYS, "[jpegmatch] image %d, RAW preview %d × %d: %s\n",
              request->imgid, request->width, request->height, error);
   }
-  else if(self)
+  else if(self && self->enabled)
   {
     // Switching images during a fit can leave the new preview cached.
     dt_dev_reprocess_preview(self->dev, self->iop_order);
@@ -184,6 +215,7 @@ static int32_t _fit_job(dt_job_t *job)
   dt_jpegmatch_request_t *request = dt_control_job_get_params(job);
   if(g_cancellable_set_error_if_cancelled(request->cancel, &request->error)) return 1;
 
+  dt_control_job_set_progress(job, 0.1);
   int width = 0, height = 0;
   g_autofree uint8_t *reference =
     dt_jpegmatch_load_reference(request->filename, &width, &height, &request->error);
@@ -194,9 +226,11 @@ static int32_t _fit_job(dt_job_t *job)
   }
   dt_print(DT_DEBUG_IMAGEIO, "[jpegmatch] image %d: aligning RAW %d × %d with JPEG %d × %d\n",
            request->imgid, request->width, request->height, width, height);
+  dt_control_job_set_progress(job, 0.25);
   request->fitted = dt_jpegmatch_fit(request->preview, request->width, request->height,
                                      reference, width, height, request->cancel,
                                      request->grid, &request->error);
+  if(request->fitted) dt_control_job_set_progress(job, 1.0);
   return request->fitted ? 0 : 1;
 }
 
@@ -233,6 +267,7 @@ static gboolean _start_fit(gpointer user_data)
   request->started = TRUE;
   gtk_label_set_text(GTK_LABEL(request->gui->label), _("matching the camera JPEG…"));
   dt_control_job_set_params(job, request, _queue_fit_result);
+  dt_control_job_add_progress(job, _("matching the camera JPEG"), FALSE);
   dt_control_add_job(DT_JOB_QUEUE_USER_BG, job);
   return G_SOURCE_REMOVE;
 }
@@ -268,17 +303,24 @@ static inline float _unit(const float value)
   return fminf(1.0f, fmaxf(0.0f, value));
 }
 
-static void _apply_grid(float *pixels, const size_t count, const float *grid)
+static void _apply_grid(float *pixels, const size_t count, const float *grid,
+                        const dt_iop_order_iccprofile_info_t *srgb)
 {
   DT_OMP_FOR()
   for(size_t index = 0; index < count; index++)
   {
     float *pixel = pixels + 4 * index;
+    dt_aligned_pixel_t bounded, encoded, matched;
+    for(int channel = 0; channel < 3; channel++)
+      bounded[channel] = _unit(pixel[channel]);
+    bounded[3] = pixel[3];
+    dt_ioppr_encode_rgb(bounded, encoded, srgb);
+
     int lower[3];
     float fraction[3];
     for(int channel = 0; channel < 3; channel++)
     {
-      const float coordinate = _unit(pixel[channel]) * (GRID_EDGE - 1);
+      const float coordinate = _unit(encoded[channel]) * (GRID_EDGE - 1);
       lower[channel] = MIN((int)coordinate, GRID_EDGE - 2);
       fraction[channel] = coordinate - lower[channel];
     }
@@ -297,7 +339,11 @@ static void _apply_grid(float *pixels, const size_t count, const float *grid)
             rgb[channel] += weight * grid[3 * node + channel];
         }
     for(int channel = 0; channel < 3; channel++)
-      pixel[channel] = _unit(rgb[channel]);
+      encoded[channel] = _unit(rgb[channel]);
+    dt_ioppr_decode_rgb(encoded, matched, srgb);
+    // Sample the JPEG LUT within its domain and carry the excess in linear light.
+    for(int channel = 0; channel < 3; channel++)
+      pixel[channel] = matched[channel] + (pixel[channel] - bounded[channel]);
   }
 }
 
@@ -313,48 +359,55 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   const int height = roi_in->height;
   const size_t count = (size_t)width * height;
   dt_jpegmatch_request_t *request = params->fitted ? NULL : _capture_request(self, piece->pipe, roi_in);
+  if(!params->fitted && !request)
+  {
+    dt_iop_image_copy_by_size(output, input, width, height, 4);
+    return;
+  }
+
   const dt_iop_order_iccprofile_info_t *work =
     dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
-  if(!work)
+  const dt_jpegmatch_global_t *profiles = self->global_data;
+  const dt_iop_order_iccprofile_info_t *srgb = profiles->srgb;
+  const dt_iop_order_iccprofile_info_t *lut_space =
+    params->fitted ? profiles->linear_rgb : srgb;
+  if(!work || !srgb || !lut_space)
   {
     if(request)
     {
       g_set_error_literal(&request->error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                          _("the RAW preview has no working color profile"));
+                          _("could not prepare the color profiles for JPEG match"));
       g_idle_add(_start_fit, request);
     }
     dt_iop_image_copy_by_size(output, input, width, height, 4);
     return;
   }
 
-  if(params->fitted || request)
+  if(params->fitted)
   {
-    const dt_iop_order_iccprofile_info_t *srgb =
-      dt_ioppr_add_profile_info_to_list(self->dev, DT_COLORSPACE_SRGB, "", INTENT_PERCEPTUAL);
     dt_ioppr_transform_image_colorspace_rgb(input, output, width, height,
-                                            work, srgb, "JPEG match preview");
-    if(params->fitted)
-    {
-      _apply_grid(output, count, params->grid);
-      dt_ioppr_transform_image_colorspace_rgb(output, output, width, height,
-                                              srgb, work, "JPEG match output");
-      return;
-    }
-
-    request->preview = g_try_new(float, count * 3);
-    if(request->preview)
-    {
-      const float *rgba = output;
-      for(size_t i = 0; i < count; i++)
-        memcpy(request->preview + 3 * i, rgba + 4 * i, 3 * sizeof(float));
-    }
-    else
-    {
-      g_set_error_literal(&request->error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
-                          _("could not allocate the RAW fitting preview"));
-    }
-    g_idle_add(_start_fit, request);
+                                            work, lut_space, "JPEG match input");
+    _apply_grid(output, count, params->grid, srgb);
+    dt_ioppr_transform_image_colorspace_rgb(output, output, width, height,
+                                            lut_space, work, "JPEG match output");
+    return;
   }
+
+  dt_ioppr_transform_image_colorspace_rgb(input, output, width, height,
+                                          work, srgb, "JPEG match preview");
+  request->preview = g_try_new(float, count * 3);
+  if(request->preview)
+  {
+    const float *rgba = output;
+    for(size_t i = 0; i < count; i++)
+      memcpy(request->preview + 3 * i, rgba + 4 * i, 3 * sizeof(float));
+  }
+  else
+  {
+    g_set_error_literal(&request->error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                        _("could not allocate the RAW fitting preview"));
+  }
+  g_idle_add(_start_fit, request);
   dt_iop_image_copy_by_size(output, input, width, height, 4);
 }
 
@@ -386,8 +439,8 @@ void gui_update(dt_iop_module_t *self)
   dt_bauhaus_combobox_set_from_value(gui->export_history, params->export_history);
   const dt_imgid_t imgid = self->dev->image_storage.id;
   dt_iop_gui_enter_critical_section(self);
-  if(gui->request && gui->request->imgid != imgid) _cancel_fit(gui->request);
-  if(gui->failed_image != imgid) gui->failed_image = 0;
+  if(gui->request && (!self->enabled || gui->request->imgid != imgid)) _cancel_fit(gui->request);
+  if(!self->enabled || gui->failed_image != imgid) gui->failed_image = 0;
   const gboolean failed = gui->failed_image == imgid && !params->fitted;
   const gboolean fitting = gui->request && !g_cancellable_is_cancelled(gui->request->cancel)
     && gui->request->started;
@@ -400,6 +453,11 @@ void gui_update(dt_iop_module_t *self)
                      : dt_image_is_raw(&self->dev->image_storage)
                        ? _("enable to match the camera JPEG")
                        : _("requires a RAW with an embedded JPEG"));
+}
+
+static void _history_changed(gpointer instance, dt_iop_module_t *self)
+{
+  if(!self->enabled) gui_update(self);
 }
 
 void gui_reset(dt_iop_module_t *self)
@@ -438,10 +496,12 @@ void gui_init(dt_iop_module_t *self)
                              _("Size of the JPEG match fit when develop history is embedded in an export. "
                                "Compact reduces the precision of the embedded grid. "
                                "All options use the original fit for rendered pixels and the RAW sidecar."));
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_HISTORY_CHANGE, _history_changed);
 }
 
 void gui_cleanup(dt_iop_module_t *self)
 {
+  DT_CONTROL_SIGNAL_DISCONNECT(_history_changed, self);
   dt_iop_gui_enter_critical_section(self);
   dt_jpegmatch_gui_t *gui = (dt_jpegmatch_gui_t *)self->gui_data;
   self->gui_data = NULL;
